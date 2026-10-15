@@ -8,6 +8,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/native_router.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -54,8 +55,49 @@ int main(int argc, char** argv) {
         {2560, 10240, "GDN qkv"}, {2560, 6144, "GDN z"}, {6144, 2560, "out-proj"}, {2560, 12288, "QSA q"}, {2560, 512, "k/v"}};
     constexpr int NMAT = 24;
     std::printf("dense_bench: %d matrices per shape in one graph; us per call (median of 30), GB/s of weights, hash\n", NMAT);
+    // DENSE_ROUTER=1: the decode router's top-10 (256 experts) for 1-4 tokens, 48 calls a graph (one per layer)
+    if (const char* e = std::getenv("DENSE_ROUTER"); e && e[0] == '1') {
+        std::mt19937 rr(7);
+        std::normal_distribution<float> nd(0.f, 2.f);
+        std::vector<float> hl(48 * 4 * 256);
+        for (auto& v : hl) v = nd(rr);
+        float* lg = sycl::malloc_device<float>(hl.size(), *s);
+        s->memcpy(lg, hl.data(), hl.size() * 4).wait();
+        int32_t* ids = sycl::malloc_device<int32_t>(48 * 4 * 10, *s);
+        float* wts = sycl::malloc_device<float>(48 * 4 * 10, *s);
+        for (int nt = 1; nt <= 4; ++nt) {
+            dpct::experimental::command_graph_ptr g;
+            dpct::experimental::begin_recording(s);
+            for (int l = 0; l < 48; ++l)
+                k::native_router_top10_multi_ne(lg + l * 4 * 256, ids + l * 40, wts + l * 40, nt, 256, s);
+            dpct::experimental::end_recording(s, &g);
+            auto* ge = new sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>(g->finalize());
+            delete g;
+            std::vector<double> us;
+            for (int i = 0; i < 60; ++i) {
+                const auto t0 = std::chrono::steady_clock::now();
+                s->ext_oneapi_graph(*ge);
+                s->wait();
+                if (i >= 10) us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 48);
+            }
+            delete ge;
+            std::sort(us.begin(), us.end());
+            std::vector<int32_t> hi(48 * 40);
+            s->memcpy(hi.data(), ids, hi.size() * 4).wait();
+            uint64_t h = fnv((const float*) hi.data(), hi.size());
+            std::vector<float> hw(48 * 40);
+            s->memcpy(hw.data(), wts, hw.size() * 4).wait();
+            h ^= fnv(hw.data(), hw.size());
+            std::printf("router top-10, 256 experts, %d tokens: %7.2f us a call (graph of 48)  hash %016llx\n", nt, us[us.size() / 2], (unsigned long long) h);
+        }
+        return 0;
+    }
+    // DENSE_ONLY=<shape index>:<cols>:<seconds> loops one shape at one column count (for hardware-counter sampling)
+    int only_shape = -1, only_cols = 0; double only_s = 0;
+    if (const char* e = std::getenv("DENSE_ONLY")) std::sscanf(e, "%d:%d:%lf", &only_shape, &only_cols, &only_s);
     for (const int t : types) {
         for (const auto& sh : shapes) {
+            if (only_shape >= 0 && &sh - shapes != only_shape) continue;
             const size_t wb = k::native_mmvq_weight_bytes(t, sh.n_in, sh.n_out), slot = (wb + 255) & ~(size_t) 255;
             uint8_t* w = (uint8_t*) sycl::malloc_device(slot * NMAT, *s);
             std::vector<uint8_t> hw(wb);
@@ -68,6 +110,7 @@ int main(int argc, char** argv) {
             void* xq = sycl::malloc_device(k::native_q8_1_bytes(sh.n_in, 4) + 256, *s);
             float* y = sycl::malloc_device<float>((size_t) 4 * sh.n_out * NMAT, *s);
             for (int nc = 1; nc <= 4; ++nc) {
+                if (only_shape >= 0 && nc != only_cols) continue;
                 k::native_quantize_q8_1(x, xq, sh.n_in, nc, s);
                 s->wait();
                 dpct::experimental::command_graph_ptr g;
@@ -79,8 +122,10 @@ int main(int argc, char** argv) {
                     sycl::ext::oneapi::experimental::graph_state::executable>(g->finalize());
                 delete g;
                 std::vector<double> us;
-                for (int i = 0; i < 40; ++i) {
-                    sycl::event e0 = s->ext_oneapi_submit_barrier();
+                const int iters = only_shape >= 0 ? std::max(40, (int) (only_s * 1e6 / (NMAT * 80.0))) : 40;
+                for (int i = 0; i < iters; ++i) {
+                    // host-timed (a barrier event's profiling hung on the A770 under xe; the graph launch cost is in it)
+                    const auto t0 = std::chrono::steady_clock::now();
                     s->ext_oneapi_graph(*ge);
                     sycl::event e1 = s->ext_oneapi_submit_barrier();
                     e1.wait();

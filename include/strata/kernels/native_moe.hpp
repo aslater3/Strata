@@ -23,6 +23,11 @@ bool native_moe_combine_hits_supported(const float* parts, const float* shared, 
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream);
+/// The stepped window's MoE tail in one launch (k = 10): CPU rows read from `mapped`, the GPU's hit rows (dst[0, *count))
+/// from `hits` as 0.0f + hit, then the combine - bitwise copy_rows_from_mapped + moe_hit_add + native_moe_combine_multi.
+void native_moe_combine_multi_mapped(const float* mapped, const float* hits, const int32_t* dst, const int32_t* count,
+                                     const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                     int n_tok, void* stream);
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream);
 /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus

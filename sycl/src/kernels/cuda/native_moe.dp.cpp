@@ -207,6 +207,63 @@ deduced. You need to update this code.
     if (error !=
         0) throw std::runtime_error(dpct::get_error_string_dummy(error));
 }
+// The MoE tail of the stepped verify window in one launch: each expert row is read where it is - the GPU's hit rows
+// (listed in dst[0, *count), entry = token * 10 + expert) from `hits` as 0.0f + hit (bitwise the zeroed row plus
+// moe_hit_add), the CPU's rows straight from the mapped (BIAS_UNCACHED) buffer - instead of copy_rows_from_mapped ->
+// moe_hit_add -> combine through `parts`. Then combine_k10_vec4's arithmetic in its order.
+void native_moe_combine_multi_mapped(const float* mapped, const float* hits, const int32_t* dst, const int32_t* count,
+                                     const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                     int n_tok, void* stream) {
+    if (!stream || k != 10 || n_tok < 1 || n_tok * 10 > 1024 || shared == nullptr || (n_embd & 3) != 0 ||
+        (((uintptr_t) mapped | (uintptr_t) hits | (uintptr_t) shared | (uintptr_t) output) & 15u) != 0)
+        throw std::invalid_argument("native MoE combine (mapped): 10 experts, aligned rows, a shared expert");
+    const int64_t n4 = n_embd >> 2;
+    strata::q_of(stream)->parallel_for<dpct_kernel_name<class combine_k10_mapped>>(
+        sycl::nd_range<3>(sycl::range(1, (unsigned) n_tok, unsigned((n4 + 127) / 128)) * sycl::range(1, 1, 128),
+                          sycl::range(1, 1, 128)),
+        [=](sycl::nd_item<3> it) {
+            const int tk = (int) it.get_group(1);
+            auto& mask = *sycl::ext::oneapi::group_local_memory_for_overwrite<uint32_t>(it.get_group());
+            if (it.get_local_linear_id() == 0) {
+                uint32_t m = 0;
+                const int c = *count;
+                for (int i = 0; i < c; ++i) {
+                    const int r = dst[i];
+                    if (r / 10 == tk) m |= 1u << (r % 10);
+                }
+                mask = m;
+            }
+            sycl::group_barrier(it.get_group());
+            const uint32_t m = mask;
+            const int64_t c4 = int64_t(it.get_group(2)) * 128 + it.get_local_id(2);
+            if (c4 >= n4) return;
+            const sycl::float4* src4 = reinterpret_cast<const sycl::float4*>(mapped) + int64_t(tk) * 10 * n4;
+            const sycl::float4* hit4 = reinterpret_cast<const sycl::float4*>(hits) + int64_t(tk) * 10 * n4;
+            const float* w = weights + tk * 10;
+            auto part = [&](int e) {
+                if ((m >> e) & 1u) {
+                    const sycl::float4 h = hit4[int64_t(e) * n4 + c4];
+                    return sycl::float4(0.0f + h.x(), 0.0f + h.y(), 0.0f + h.z(), 0.0f + h.w());
+                }
+                return src4[int64_t(e) * n4 + c4];
+            };
+            const float w0 = w[0];
+            const sycl::float4 p0 = part(0);
+            sycl::float4 sum(p0.x() * w0, p0.y() * w0, p0.z() * w0, p0.w() * w0);
+#pragma unroll
+            for (int e = 1; e < 10; ++e) {
+                const float we = w[e];
+                const sycl::float4 p = part(e);
+                sum.x() = sycl::fma(p.x(), we, sum.x());
+                sum.y() = sycl::fma(p.y(), we, sum.y());
+                sum.z() = sycl::fma(p.z(), we, sum.z());
+                sum.w() = sycl::fma(p.w(), we, sum.w());
+            }
+            const sycl::float4 sh = reinterpret_cast<const sycl::float4*>(shared)[int64_t(tk) * n4 + c4];
+            sum.x() += sh.x(); sum.y() += sh.y(); sum.z() += sh.z(); sum.w() += sh.w();
+            reinterpret_cast<sycl::float4*>(output)[int64_t(tk) * n4 + c4] = sum;
+        });
+}
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)

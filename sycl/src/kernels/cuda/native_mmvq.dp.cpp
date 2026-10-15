@@ -101,6 +101,12 @@ struct Q6KBlock {
     int8_t scales[16];
     sycl::half d;
 };
+// Q6_K: each byte of v is a 6-bit value 0..63; minus 32 as int8 in every byte. The values never leave int8 range, so
+// the saturating per-byte subtract (dpct::vectorized_binary sub_sat, unpacked byte by byte) is not needed: bit 7 set
+// in every byte keeps the per-byte subtract from borrowing, and flipping it back gives the same bytes in 3 ops.
+__dpct_inline__ int q6_sub32(int v) {
+    return (int) ((((uint32_t) v | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+}
 struct Q40Block {
     sycl::half d;
     uint8_t qs[16];
@@ -1156,7 +1162,7 @@ struct Q6KTraits {
         for (int i = 0; i < 2; ++i) {
             const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
             const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-            r.vi[i] = dpct::vectorized_binary<sycl::char4>(vil | vih, 0x20202020, dpct::sub_sat());
+            r.vi[i] = q6_sub32(vil | vih);
             r.dsc[i] = d * (float) w->scales[scale_offset + 4 * i];
         }
         return r;
@@ -1522,12 +1528,6 @@ __dpct_inline__ sycl::int4 ld_i4_a4(const int* p) {
     v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p));
     return v;
 }
-// Q6_K: per-byte (v - 32) of four 6-bit values (bytes 0..63): no byte can saturate, so this is the saturating char4 subtract's
-// result exactly, in four integer ops (SWAR: no borrow crosses a byte) instead of the per-byte vector builtin.
-__dpct_inline__ int q6_sub32(int x) {
-    const uint32_t u = (uint32_t) x;
-    return (int) (((u | 0x80808080u) - 0x20202020u) ^ (~u & 0x80808080u));
-}
 __dpct_inline__ sycl::int4 load16_a2(const void* p) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     const sycl::int4* q = reinterpret_cast<const sycl::int4*>(a & ~uintptr_t(15));
@@ -1846,10 +1846,13 @@ struct WideQ4K {
         r.dl = dm.x() * s0; r.ml = dm.y() * m0; r.dh = dm.x() * s1; r.mh = dm.y() * m1;
         return r;
     }
-    static float apply(const W& r, const Q81Block* xb) {   // xb = this column's Q8_1 blocks of the 256-block
+    // one4 = 0x01010101 from the kernel as a value the compiler cannot fold: with the literal, IGC turned each
+    // dp4a4(ones, u) (the activation sum of the min term) into 16 byte movs + 8 add3 per SIMD16 half, ~60% of the
+    // 4-column kernel's integer instructions. The same integers either way, so the same bits.
+    static float apply(const W& r, const Q81Block* xb, int one4 = 0x01010101) {   // xb = this column's Q8_1 blocks of the 256-block
         const Q81Block* a = xb + r.sb; const Q81Block* c = xb + r.sb + 1;
         const sycl::int4 ua = ld_q8_16(a, r.half), uc = ld_q8_16(c, r.half);
-        const sycl::int4 ones(0x01010101, 0x01010101, 0x01010101, 0x01010101);
+        const sycl::int4 ones(one4, one4, one4, one4);
         const float da = (float) a->ds[0], dc = (float) c->ds[0];
         return da * (r.dl * (float) dp4a4(r.lo, ua, 0) - r.ml * (float) dp4a4(ones, ua, 0)) +
                dc * (r.dh * (float) dp4a4(r.hi, uc, 0) - r.mh * (float) dp4a4(ones, uc, 0));
@@ -1862,8 +1865,8 @@ struct WideQ4K {
         A v; v.ua = ld_q8_16(a, half); v.uc = ld_q8_16(c, half); v.da = (float) a->ds[0]; v.dc = (float) c->ds[0];
         return v;
     }
-    static float dot(const W& r, const A& v) {   // apply's expression, the same operations in the same order
-        const sycl::int4 ones(0x01010101, 0x01010101, 0x01010101, 0x01010101);
+    static float dot(const W& r, const A& v, int one4 = 0x01010101) {   // apply's expression, the same operations in the same order
+        const sycl::int4 ones(one4, one4, one4, one4);
         return v.da * (r.dl * (float) dp4a4(r.lo, v.ua, 0) - r.ml * (float) dp4a4(ones, v.ua, 0)) +
                v.dc * (r.dh * (float) dp4a4(r.hi, v.uc, 0) - r.mh * (float) dp4a4(ones, v.uc, 0));
     }
@@ -1886,10 +1889,10 @@ struct WideQ5K {
         r.dl = dm.x() * s0; r.ml = dm.y() * m0; r.dh = dm.x() * s1; r.mh = dm.y() * m1;
         return r;
     }
-    static float apply(const W& r, const Q81Block* xb) { return WideQ4K::apply(r, xb); }
+    static float apply(const W& r, const Q81Block* xb, int one4 = 0x01010101) { return WideQ4K::apply(r, xb, one4); }
     using A = WideQ4K::A;
     static A act(const Q81Block* xb, int g) { return WideQ4K::act(xb, g); }
-    static float dot(const W& r, const A& v) { return WideQ4K::dot(r, v); }
+    static float dot(const W& r, const A& v, int one4 = 0x01010101) { return WideQ4K::dot(r, v, one4); }
 };
 #ifndef STRATA_IQ4_LUT_SWAR
 #define STRATA_IQ4_LUT_SWAR 0
@@ -1925,7 +1928,7 @@ struct WideIQ4XS {
         r.d = (float) b->d * (float) (ls - 32);
         return r;
     }
-    static float apply(const W& r, const Q81Block* xb) {
+    static float apply(const W& r, const Q81Block* xb, int = 0) {
         const Q81Block* a = xb + r.sb;
         return r.d * (float) a->ds[0] * (float) dp4a4(r.hi, ld_q8_16(a, 1), dp4a4(r.lo, ld_q8_16(a, 0), 0));
     }
@@ -1935,7 +1938,7 @@ struct WideIQ4XS {
         A v; v.u0 = ld_q8_16(a, 0); v.u1 = ld_q8_16(a, 1); v.ds = (float) a->ds[0];
         return v;
     }
-    static float dot(const W& r, const A& v) { return r.d * v.ds * (float) dp4a4(r.hi, v.u1, dp4a4(r.lo, v.u0, 0)); }
+    static float dot(const W& r, const A& v, int = 0) { return r.d * v.ds * (float) dp4a4(r.hi, v.u1, dp4a4(r.lo, v.u0, 0)); }
 };
 // SYCL port: native_mmvq_wide_kernel with RPW rows per sub-group (STRATA_MMVQ_WIDE_K_RPW): each column's activations
 // are loaded once (act) and used by the RPW rows (dot); a row's lanes, its k order and its butterfly are the
@@ -1954,6 +1957,7 @@ void native_mmvq_wide_rpw_kernel(const typename F::Block* __restrict__ w, const 
 #pragma unroll
     for (int r = 0; r < RPW; ++r) wr[r] = w + std::size_t(row0 + (row0 + r < n_out ? r : 0)) * blocks_per_row;
     float acc[RPW][NCOLS] = {};
+    const int one4 = 0x01010101 + (n_in >> 31);   // n_in >= 0: 0x01010101, unknown to the compiler (see WideQ4K::apply)
     for (int kbx = sub; kbx < blocks_per_row; kbx += 4) {
         typename F::W wv[RPW];
 #pragma unroll
@@ -1962,7 +1966,7 @@ void native_mmvq_wide_rpw_kernel(const typename F::Block* __restrict__ w, const 
         for (int j = 0; j < NCOLS; ++j) {
             const typename F::A a = F::act(x + std::size_t(j) * x_stride + kbx * (QK / Q8K), g);
 #pragma unroll
-            for (int r = 0; r < RPW; ++r) acc[r][j] += F::dot(wv[r], a);
+            for (int r = 0; r < RPW; ++r) acc[r][j] += F::dot(wv[r], a, one4);
         }
     }
     auto sg = item.get_sub_group();
@@ -1991,10 +1995,11 @@ void native_mmvq_wide_kernel(const typename F::Block* __restrict__ w, const Q81B
     const int g = lane & 7, sub = lane >> 3;
     const typename F::Block* wr = w + std::size_t(row) * blocks_per_row;
     float acc[NCOLS] = {};
+    const int one4 = 0x01010101 + (n_in >> 31);   // n_in >= 0: 0x01010101, unknown to the compiler (see WideQ4K::apply)
     for (int kbx = sub; kbx < blocks_per_row; kbx += 4) {
         const typename F::W wv = F::load(wr + kbx, g);
 #pragma unroll
-        for (int j = 0; j < NCOLS; ++j) acc[j] += F::apply(wv, x + std::size_t(j) * x_stride + kbx * (QK / Q8K));
+        for (int j = 0; j < NCOLS; ++j) acc[j] += F::apply(wv, x + std::size_t(j) * x_stride + kbx * (QK / Q8K), one4);
     }
     auto sg = item.get_sub_group();
 #pragma unroll

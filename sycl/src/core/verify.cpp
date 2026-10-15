@@ -1525,6 +1525,19 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         const int32_t* p_start2 = pl + ptr_off + 4 * capx;
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         float* parts_out = parts_ + (size_t) tb * K * N;
+        // copy_rows_from_mapped + moe_hit_add + the combine as one launch, on the path it is bitwise (stepped, batched
+        // rows, the k = 10 combine, the CPU's rows in the mapped buffer). A770, 8K bench, 4 same-day pairs: GPU wait
+        // 32.06-32.20 -> 31.86-31.98 ms/round, lower in every pair, same ids. Default on Alchemist only, where it was
+        // measured; elsewhere the three launches as before. STRATA_MOE_TAIL_FUSE=1 forces it on, =0 off.
+        static const bool tail_fuse_env = [cs] {
+            const char* e = std::getenv("STRATA_MOE_TAIL_FUSE");
+            if (e != nullptr) return std::atoi(e) != 0;
+            return strata::intel_gpu_gen(cs->get_device()) == strata::IntelGpuGen::Alchemist;
+        }();
+        const bool tail_fused = tail_fuse_env && !ar_on() && !device_plan_ && !remote_opt_ && dec_batch && n > 1 && K == 10 &&
+                                !sg_gated_[grp] && native_moe_combine_enabled() && (N & 3) == 0 &&
+                                ((((uintptr_t) (m_ymiss_ + (size_t) tb * K * N)) | (uintptr_t) hit_out |
+                                  (uintptr_t) (shared_ + tb * N) | (uintptr_t) (bo_ + tb * N)) & 15u) == 0;
         const auto& lay = strata::kernels::cpu::expert_layout();
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
@@ -1578,7 +1591,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             } else {
                 wait_flag_ge(m_flag_, ring, cs);               // the CPU's share is in the mapped rows
                 stamp(l, 23, grp);
-                if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
+                if (tail_fused) {}   // STRATA_MOE_TAIL_FUSE: the combine below reads the mapped rows and the hits itself
+                else if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
                     remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
                 else if (dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
                     copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
@@ -1586,7 +1600,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 else
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
-            moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            if (!tail_fused) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
@@ -1595,6 +1609,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             ev_join_ != nullptr) {
             cs->ext_oneapi_submit_barrier({*ev_join_});
         }
+        if (tail_fused) {
+            try {
+                native_moe_combine_multi_mapped(m_ymiss_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                                shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+            } catch (const std::exception& e) { err = "verify combine (mapped): " + std::string(e.what()); return false; }
+        } else
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
@@ -1978,9 +1998,34 @@ bool Verifier::capture_commit(std::string &err) try {
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        // The GDN layers' conv history and state replay in two launches for the whole range (gdn_commit_replay_layers:
+        // the per-layer kernels' bodies, the same state bits) instead of two per layer. A770: 36 layers 1.96 -> 0.83 ms at
+        // 3 kept rows (gdn_bench GDN_CBATCH, 0 of 29.4M floats differ); the draft round waits behind the commit, so
+        // drafting 7.51/7.31 -> 6.58/6.44 ms a round (8K bench). Default on Alchemist, where it was measured;
+        // STRATA_GDN_COMMIT_BATCH=1 forces it on, =0 off (it declines where the per-layer commit is not the split replay).
+        bool gdn_batched = false;
+        {
+            static const bool batch_env = [this] {
+                const char* e = std::getenv("STRATA_GDN_COMMIT_BATCH");
+                if (e != nullptr) return std::atoi(e) != 0;
+                return strata::intel_gpu_gen(cs_->get_device()) == strata::IntelGpuGen::Alchemist;
+            }();
+            int64_t n_gdn = 0;
+            for (int64_t l = lb_; l < le_; ++l) n_gdn += is_qsa_layer(g, l) ? 0 : 1;
+            if (batch_env && n_gdn > 0) {
+                float* state0 = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+                gdn_batched = gdn_commit_replay_layers(
+                    state0, (int64_t) gdn_floats, (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+                    qkv_L_ + (size_t) gdn_index * MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C,
+                    gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C,
+                    (int) g.ssm_k_heads, (int) HV, (int) MT, (int) n_gdn, commit_, cs_);
+            }
+        }
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
-            if (!is_qsa_layer(g, l)) {
+            if (!is_qsa_layer(g, l) && gdn_batched) {
+                ++gdn_index;   // committed above
+            } else if (!is_qsa_layer(g, l)) {
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
@@ -2780,7 +2825,10 @@ bool Verifier::commit(int n_keep, std::string &err) try {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && one_token_self_commit() && !self_commit_off_) {
+    // the same condition as record_window's self_commit: with STRATA_QFUSE a one-token window does NOT advance the state
+    // itself, so the commit graph must run (without !g_qfuse() here, QFUSE never committed one-token rounds - wrong
+    // output on every backend whose one-token self-commit is on, i.e. all but HIP)
+    if (last_t_ == 1 && !g_qfuse() && one_token_self_commit() && !self_commit_off_) {
         // a one-token window has advanced the state itself (record_window): no commit graph
     } else {
         std::atomic_thread_fence(std::memory_order_seq_cst);
