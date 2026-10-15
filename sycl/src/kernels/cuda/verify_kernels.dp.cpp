@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #define DPCT_PROFILING_ENABLED
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/sycl.hpp>
 #include "strata/kprof.hpp"
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -1883,6 +1884,27 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
             });
 }
 
+// Large-GRF mode for the GDN recurrence kernels on Arc A-series (Alchemist): at 128 registers the step kernel spills
+// ~7.6 KB per SIMD32 thread on the A770 (unitrace: its 32 state rows a thread alone fill the default file). The same
+// arithmetic (bitwise); STRATA_GDN_LARGE_GRF=1 forces it on, =0 off.
+inline bool gdn_large_grf(sycl::queue* q) {
+    static const bool v = [q] {
+        const char* e = std::getenv("STRATA_GDN_LARGE_GRF");
+        if (e != nullptr) return std::atoi(e) != 0;
+        return strata::intel_gpu_gen(q->get_device()) == strata::IntelGpuGen::Alchemist;
+    }();
+    return v;
+}
+struct gdn_big_name;
+template <class Name, class R, class F>
+void gdn_launch(sycl::queue* q, R range, F f) {
+    if (gdn_large_grf(q))
+        strata::kprof::kp(q, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<gdn_big_name, Name>>(range,
+            sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync,
+                                                        sycl::ext::intel::experimental::grf_size<256>}, f);
+    else
+        strata::kprof::kp(q, __FILE__, __func__, __LINE__)->template parallel_for<Name>(range, sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync}, f);
+}
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
@@ -1929,11 +1951,10 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-                ->template parallel_for<
+            gdn_launch<
                     dpct_kernel_name<class gdn_state_replay_kernel_e4d4c4,
-                                     dpct_kernel_scalar<kVerifyMaxT>>>(
-                    sycl::nd_range<3>(grid * block, block), exp_props,
+                                     dpct_kernel_scalar<kVerifyMaxT>>>(strata::q_of(stream),
+                    sycl::nd_range<3>(grid * block, block),
                     [=](sycl::nd_item<3> item_ct1) {
                         gdn_state_replay_kernel<kVerifyMaxT>(
                             state, h, conv_channels, gate, beta, h_k, h_v,
@@ -1950,11 +1971,10 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-                    ->template parallel_for<
+                gdn_launch<
                         dpct_kernel_name<class gdn_step_split_kernel_83c676,
-                                         dpct_kernel_scalar<true>>>(
-                        sycl::nd_range<3>(grid * block, block), exp_props,
+                                         dpct_kernel_scalar<true>>>(strata::q_of(stream),
+                        sycl::nd_range<3>(grid * block, block),
                         [=](sycl::nd_item<3> item_ct1) {
                             gdn_step_split_kernel<true>(
                                 state, h, conv_channels, gate, beta, y, h_k,
@@ -1972,13 +1992,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-                    ->template parallel_for<
+                gdn_launch<
                         dpct_kernel_name<class gdn_out_norm_kernel_a650eb,
-                                         dpct_kernel_scalar<true>>>(
+                                         dpct_kernel_scalar<true>>>(strata::q_of(stream),
                         sycl::nd_range<3>(ng * sycl::range(1, RG, S),
                                           sycl::range(1, RG, S)),
-                        exp_props,
                         [=](sycl::nd_item<3> item_ct1)
                             [[sycl::reqd_sub_group_size(32)]] {
                                 gdn_out_norm_kernel<true>(z, gamma, eps, y, h_v,
@@ -1996,13 +2014,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-                    ->template parallel_for<
+                gdn_launch<
                         dpct_kernel_name<class gdn_out_norm_kernel_f6dfab,
-                                         dpct_kernel_scalar<false>>>(
+                                         dpct_kernel_scalar<false>>>(strata::q_of(stream),
                         sycl::nd_range<3>(ng * sycl::range(1, RG, S),
                                           sycl::range(1, RG, S)),
-                        exp_props,
                         [=](sycl::nd_item<3> item_ct1)
                             [[sycl::reqd_sub_group_size(32)]] {
                                 gdn_out_norm_kernel<false>(
@@ -2023,13 +2039,11 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-                ->template parallel_for<
-                    dpct_kernel_name<class gdn_step_commit_kernel_5d9da7>>(
+            gdn_launch<
+                    dpct_kernel_name<class gdn_step_commit_kernel_5d9da7>>(strata::q_of(stream),
                     sycl::nd_range<3>(sycl::range(1, 4u, (unsigned)h_v) *
                                           sycl::range(1, RG, 32),
-                                      sycl::range(1, RG, 32)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
+                                      sycl::range(1, RG, 32)), [=](sycl::nd_item<3> item_ct1) {
                         gdn_step_commit_kernel(state, h, conv_channels, gate,
                                                beta, h_k, h_v, n_keep);
                     });
@@ -2049,11 +2063,10 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-                ->template parallel_for<dpct_kernel_name<
+            gdn_launch<dpct_kernel_name<
                     class gdn_step_norm_multi_kernel_42ae26,
-                    dpct_kernel_scalar<true>, dpct_kernel_scalar<true>>>(
-                    sycl::nd_range<3>(g1 * b1, b1), exp_props,
+                    dpct_kernel_scalar<true>, dpct_kernel_scalar<true>>>(strata::q_of(stream),
+                    sycl::nd_range<3>(g1 * b1, b1),
                     [=](sycl::nd_item<3> item_ct1)
                         [[sycl::reqd_sub_group_size(32)]] {
                             gdn_step_norm_multi_kernel<true, true>(
@@ -2070,11 +2083,10 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-                ->template parallel_for<dpct_kernel_name<
+            gdn_launch<dpct_kernel_name<
                     class gdn_step_norm_multi_kernel_42ae26,
-                    dpct_kernel_scalar<false>, dpct_kernel_scalar<true>>>(
-                    sycl::nd_range<3>(g1 * b1, b1), exp_props,
+                    dpct_kernel_scalar<false>, dpct_kernel_scalar<true>>>(strata::q_of(stream),
+                    sycl::nd_range<3>(g1 * b1, b1),
                     [=](sycl::nd_item<3> item_ct1)
                         [[sycl::reqd_sub_group_size(32)]] {
                             gdn_step_norm_multi_kernel<false, true>(
@@ -2092,11 +2104,10 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-            ->template parallel_for<dpct_kernel_name<
+        gdn_launch<dpct_kernel_name<
                 class gdn_step_norm_multi_kernel_42ae26,
-                dpct_kernel_scalar<true>, dpct_kernel_scalar<false>>>(
-                sycl::nd_range<3>(g1 * b1, b1), exp_props,
+                dpct_kernel_scalar<true>, dpct_kernel_scalar<false>>>(strata::q_of(stream),
+                sycl::nd_range<3>(g1 * b1, b1),
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(32)]] {
                         gdn_step_norm_multi_kernel<true, false>(
@@ -2112,11 +2123,10 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-            ->template parallel_for<dpct_kernel_name<
+        gdn_launch<dpct_kernel_name<
                 class gdn_step_norm_multi_kernel_42ae26,
-                dpct_kernel_scalar<false>, dpct_kernel_scalar<false>>>(
-                sycl::nd_range<3>(g1 * b1, b1), exp_props,
+                dpct_kernel_scalar<false>, dpct_kernel_scalar<false>>>(strata::q_of(stream),
+                sycl::nd_range<3>(g1 * b1, b1),
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(32)]] {
                         gdn_step_norm_multi_kernel<false, false>(
