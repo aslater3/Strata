@@ -712,9 +712,16 @@ struct PeerPrefill {
 // the budget counts (bytes_needed_impl, which sizes the expert cache and the prompt path's loan) must be the same number.
 // 128 reads a prompt 1.1-1.3% faster on two Arc Pro B65s with the lane-cell score phase, but its extra 1.2 GB comes out of
 // the expert cache on every card (an 8 GB A750 most), so the default stays 32.
+// Arc A-series (Alchemist) with 16 GB: 128 by default. A770, 8K code prompt, 2 pairs: qsa attn 2269/2270 -> 2077/2078
+// ms, prompt 712.3/755.5 -> 738.6/763.8 tok/s, bitwise (every query's work-groups are its own). STRATA_ATTN_BATCH wins.
 static int64_t attn_batch_setting() {
     const char* v = std::getenv("STRATA_ATTN_BATCH");
-    const long long n = v ? std::atoll(v) : 32;
+    static const long long def = [] {
+        auto d = strata::q_of(nullptr)->get_device();
+        const bool big = d.get_info<sycl::info::device::global_mem_size>() >= (12ull << 30);
+        return strata::intel_gpu_gen(d) == strata::IntelGpuGen::Alchemist && big ? 128LL : 32LL;
+    }();
+    const long long n = v ? std::atoll(v) : def;
     return (n >= 1 && n <= 1024) ? (int64_t) n : 32LL;
 }
 // A chunk of T tokens never runs more than T queries at once: the scratch of the rest would sit unused.
