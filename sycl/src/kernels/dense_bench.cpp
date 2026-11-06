@@ -129,8 +129,7 @@ int main(int argc, char** argv) {
                     s->ext_oneapi_graph(*ge);
                     sycl::event e1 = s->ext_oneapi_submit_barrier();
                     e1.wait();
-                    const double ns = (double) (e1.get_profiling_info<sycl::info::event_profiling::command_end>() -
-                                                e0.get_profiling_info<sycl::info::event_profiling::command_start>());
+                    const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
                     if (i >= 10) us.push_back(ns / 1e3 / NMAT);
                 }
                 delete ge;
