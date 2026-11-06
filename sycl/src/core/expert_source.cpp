@@ -64,6 +64,13 @@
 
 namespace strata::core {
 
+namespace {
+bool lend_first_wanted() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_RESIDENT_LEND_FIRST"); return e && *e && std::strcmp(e, "0") != 0; }();
+    return v;
+}
+}  // namespace
+
 namespace detail {
 
 bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64_t& bytes) {
@@ -1727,6 +1734,8 @@ bool FileExpertSource::pin_cache_complement(
     }
 #endif
     const bool what_fits = budget_bytes == kResidentWhatFits;   // #467: the soft mode's second try
+    int64_t budget_lend_keep = -1;   // STRATA_RESIDENT_LEND_FIRST: the lend region a short budget keeps (below)
+    uint64_t lend_reserve = 0;
     uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
     uint64_t budget_commit = std::numeric_limits<uint64_t>::max();
     if (budget_bytes > 0) {
@@ -1760,13 +1769,28 @@ bool FileExpertSource::pin_cache_complement(
         std::vector<uint64_t> ranked(offsets.size(), kNoComplement);
         uint64_t at = 0;
         int64_t held = 0;
+        // STRATA_RESIDENT_LEND_FIRST=1: when the budget cannot hold the whole complement, the prompt path's lend
+        // region is reserved before the complement's coldest experts.  Every lent slot is refilled after every
+        // prompt (a read from the files without its RAM copy: 1,737 slots, 3.29 GiB, 5.5 s on an A770 with 14.2 of
+        // 14.9 GiB of complement held), while the complement's tail is the least-routed experts.  Default off:
+        // without it a short budget keeps no lend region (as before).
+        if (lend_first_wanted() && lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty()) {
+            // STRATA_RESIDENT_LEND_GIB=N: reserve at most N GiB of the lend region (its last slots, the ones a short
+            // prompt lends first); the rest of it stays on the files
+            uint64_t lend_cap = budget_bytes;
+            if (const char* g = std::getenv("STRATA_RESIDENT_LEND_GIB"); g && *g)
+                lend_cap = std::min<uint64_t>(lend_cap, (uint64_t) (std::max(0.0, std::atof(g)) * 1073741824.0));
+            budget_lend_keep = detail::choose_resident_keep_from(slot_bytes, 0, lend_cap, lend_from_slot);
+            if (budget_lend_keep < 0) budget_lend_keep = n_slots;
+            for (int64_t sl = budget_lend_keep; sl < n_slots; ++sl) lend_reserve += slot_bytes[(size_t) sl];
+        }
         if (rank != nullptr)
             for (const auto& pr : *rank) {
                 if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
                 const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
                 if (offsets[i] == kNoComplement || ranked[i] != kNoComplement) continue;   // on a GPU, or twice
                 const uint64_t b = layer_blob_bytes_[(size_t) pr.first];
-                if (b > budget_bytes - at) continue;
+                if (b > budget_bytes - lend_reserve - at) continue;
                 ranked[i] = at;
                 at += b;
                 ++held;
@@ -1778,9 +1802,22 @@ bool FileExpertSource::pin_cache_complement(
         std::fprintf(stderr, "FileExpertSource: RAM budget %.2f GiB: %lld of the %.2f GiB of experts the GPU cache does "
                              "not hold, by profile rank; the rest are read from the files\n",
                      (double) budget_bytes / 1073741824.0, (long long) held, (double) bytes / 1073741824.0);
+        if (budget_lend_keep >= 0 && budget_lend_keep < n_slots) {   // the reserved lend region, after the ranked
+            for (size_t k = 0; k < primary_gpu_pairs.size(); ++k) {
+                if (pair_slot[k] < budget_lend_keep) continue;
+                const size_t i = (size_t) primary_gpu_pairs[k].first * (size_t) n_expert_ + (size_t) primary_gpu_pairs[k].second;
+                ranked[i] = at;
+                at += layer_blob_bytes_[(size_t) primary_gpu_pairs[k].first];
+            }
+            std::fprintf(stderr, "FileExpertSource: STRATA_RESIDENT_LEND_FIRST: %lld lend-region slots (%.2f GiB) reserved "
+                                 "before the complement's coldest experts\n", (long long) (n_slots - budget_lend_keep),
+                         (double) lend_reserve / 1073741824.0);
+        } else {
+            budget_lend_keep = -1;
+            lend_from_slot = -1;
+        }
         offsets.swap(ranked);
         bytes = at;
-        lend_from_slot = -1;
     }
 
     const bool lend = lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty();
@@ -1811,7 +1848,9 @@ bool FileExpertSource::pin_cache_complement(
     // their slots after it, so the ones that fit are kept here too (from the last slot down: a short prompt lends
     // only the last few).  The rest keep the mapped-file fallback.
     int64_t keep_from = n_slots;
-    if (lend) {
+    if (lend && budget_lend_keep >= 0) {
+        keep_from = budget_lend_keep;   // planned with the budget above
+    } else if (lend) {
         keep_from = detail::choose_resident_keep_from(slot_bytes, bytes, budget, lend_from_slot);
         if (keep_from < 0) keep_from = n_slots;
         if (keep_from < n_slots) {
